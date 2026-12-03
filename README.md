@@ -4,7 +4,7 @@ Shared GitHub Actions for the foundations platform. An application repository ke
 
 ```
 application repo                          this repo                            foundations repo
-deploy/  (Kustomize, Helm or YAML)  ->  render, seal secrets, validate  ->  gitops/projects/<project>/app/  ->  Argo CD  ->  cluster
+deploy/  (Kustomize, Helm or YAML)  ->  render, seal secrets, validate  ->  gitops/projects/<project>/<environment>/app/  ->  Argo CD  ->  cluster
 GitHub secrets APP_*                     (same checks as foundations CI)
 ```
 
@@ -27,7 +27,7 @@ jobs:
     if: github.event_name == 'pull_request'
     uses: o-fabric-io/ci-workflows/.github/workflows/gitops-deploy.yml@main
     with:
-      project: acme                          # namespace / directory in foundations
+      project: acme                          # directory in foundations: gitops/projects/acme/<environment>
       path: deploy/overlays/production       # Kustomize, Helm chart or plain YAML
       images: ghcr.io/acme/api=sha-${{ github.sha }}
       publish: false
@@ -51,12 +51,12 @@ Build and push the image in an earlier job and reference it by tag or digest in 
 
 | Input | Default | Meaning |
 |---|---|---|
-| `project` | required | Project (namespace). Must exist in foundations (`scripts/project.py new`). |
+| `project` | required | Project in foundations. Its environment must exist (`scripts/project.py new <project> --env <environment>`). |
 | `path` | `deploy` | Directory with the manifests. A `kustomization.yaml` means Kustomize, a `Chart.yaml` means Helm, otherwise every YAML file is used as is. |
 | `images` | | One `repository=tag` per line (`repository=sha256:...` for a digest). Replaces the image of every container and init container that uses that repository. |
 | `helm-values` | | Helm only: values files relative to `path`, one per line. |
 | `secret-groups` | | One `PREFIX:secret-name` per line: see below. |
-| `environment` | | GitHub Environment whose secrets (and approvals) apply. |
+| `environment` | `production` in foundations | Selects `gitops/projects/<project>/<environment>/` and the namespace `<project>-<environment>`. When set it is also the GitHub Environment whose secrets (and approvals) apply; empty = repository secrets only. |
 | `publish` | `true` | `false` renders and validates only. Use it on pull requests. |
 | `foundations-repo` / `foundations-ref` | `o-fabric-io/foundations` / `main` | Where to publish. |
 | `kubeseal-version` | `0.41.2` | Must match the Sealed Secrets controller in the cluster. |
@@ -86,11 +86,11 @@ The platform also creates `postgres` and `valkey` Secrets in the project namespa
 
 ## What the pipeline guarantees (and refuses)
 
-- Everything the application owns lands in `gitops/projects/<project>/app/` and is **replaced as a whole** on each deploy. Nothing else in the project directory (namespace, database and Valkey credentials) is touched.
-- Refused, with a message: a `Namespace` object, any cluster-scoped object (`ClusterRole`, `CustomResourceDefinition`, ...), a plaintext `Secret`, a namespace other than the project's. Unset namespaces are set to the project's.
-- The result is validated with the foundations repository's own checks (`validate_gitops.py --project`: schema, pinned image tags, no plaintext secrets, project scope) **before** anything is committed.
+- Everything the application owns lands in `gitops/projects/<project>/<environment>/app/` and is **replaced as a whole** on each deploy. Nothing else in the environment directory (namespace, database and Valkey credentials) is touched.
+- Refused, with a message: a `Namespace` object, any cluster-scoped object (`ClusterRole`, `CustomResourceDefinition`, ...), a plaintext `Secret`, a namespace other than `<project>-<environment>`. Unset namespaces are set to it.
+- The result is validated with the foundations repository's own checks (`validate_gitops.py --project <p> --env <e>`: schema, pinned image tags, no plaintext secrets, project scope) **before** anything is committed.
 - Nothing changed means no commit: re-running a deploy is safe. A failed run publishes nothing.
-- One deploy per project at a time (`concurrency`); the push rebases and retries when other projects deploy at the same moment.
+- One deploy per project and environment at a time (`concurrency`); the push rebases and retries when other projects deploy at the same moment.
 - The commit message carries the source repository and commit (`deploy(acme): ... Source: acme/api@<sha>`).
 
 ## Security notes
