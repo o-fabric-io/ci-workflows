@@ -12,6 +12,7 @@ gitops/projects/<project>/app/ of the foundations repository; nothing else in th
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -156,6 +157,58 @@ def write_rendered(docs: list[dict], app_dir: Path) -> None:
     print(f"rendered {len(docs)} objects into {app_dir.as_posix()}")
 
 
+# ---------------------------------------------------------------- restart on secret change
+
+WORKLOADS = {"Deployment", "StatefulSet", "DaemonSet"}
+
+
+def referenced_secrets(pod_spec: dict) -> set[str]:
+    """Names of Secrets a pod template reads: env valueFrom, envFrom, volumes (including projected)."""
+    names: set[str] = set()
+    for field in ("containers", "initContainers"):
+        for c in pod_spec.get(field) or []:
+            for e in c.get("env") or []:
+                ref = (e.get("valueFrom") or {}).get("secretKeyRef") or {}
+                if ref.get("name"):
+                    names.add(ref["name"])
+            for ef in c.get("envFrom") or []:
+                if (ef.get("secretRef") or {}).get("name"):
+                    names.add(ef["secretRef"]["name"])
+    for v in pod_spec.get("volumes") or []:
+        if (v.get("secret") or {}).get("secretName"):
+            names.add(v["secret"]["secretName"])
+        for src in (v.get("projected") or {}).get("sources") or []:
+            if (src.get("secret") or {}).get("name"):
+                names.add(src["secret"]["name"])
+    return names
+
+
+def secret_fingerprints(app_dir: Path, groups: list[tuple[str, str]]) -> dict[str, str]:
+    """The keyed fingerprint project.py wrote into each sealed file. It changes exactly when a secret's values change."""
+    out: dict[str, str] = {}
+    for _, name in groups:
+        f = app_dir / "secrets" / f"{name}.sealed.yaml"
+        m = re.search(r"^# fingerprint: (\S+)$", f.read_text(encoding="utf-8"), re.MULTILINE) if f.exists() else None
+        out[name] = m.group(1) if m else "unversioned"
+    return out
+
+
+def annotate_secret_checksums(docs: list[dict], fingerprints: dict[str, str]) -> int:
+    """Kubernetes does not restart pods when a Secret changes (env vars are read at start). Put a checksum of the
+    secrets a workload uses on its pod template: a new secret value changes the template, and the rollout follows."""
+    n = 0
+    for doc in docs:
+        if doc["kind"] not in WORKLOADS:
+            continue
+        template = (doc.get("spec") or {}).get("template") or {}
+        used = sorted(referenced_secrets(template.get("spec") or {}) & fingerprints.keys())
+        if not used:
+            continue
+        digest = hashlib.sha256("\n".join(f"{u}={fingerprints[u]}" for u in used).encode()).hexdigest()[:16]
+        template.setdefault("metadata", {}).setdefault("annotations", {})["checksum.foundations.io/secrets"] = digest
+        n += 1
+    return n
+
 # ---------------------------------------------------------------- secrets
 
 def parse_groups(text: str) -> list[tuple[str, str]]:
@@ -255,10 +308,13 @@ def main() -> None:
     app_dir = fdir / "gitops" / "projects" / a.project / "app"
 
     docs = process_docs(render_source(src, a.project, a.helm_values.split()), a.project, parse_images(a.images))
-    write_rendered(docs, app_dir)
     groups = parse_groups(a.secret_groups)
     if groups or (app_dir / "secrets").exists():
         seal_groups(fdir, a.project, groups, a.secrets_env, a.fingerprint_key_env or None, app_dir)
+    restarted = annotate_secret_checksums(docs, secret_fingerprints(app_dir, groups)) if groups else 0
+    if restarted:
+        print(f"added a secret checksum to {restarted} workload(s): they restart when a secret value changes")
+    write_rendered(docs, app_dir)
 
     print("== validating")
     proc = subprocess.run([sys.executable, "scripts/ci/validate_gitops.py", "--project", a.project], cwd=fdir, capture_output=True, text=True)

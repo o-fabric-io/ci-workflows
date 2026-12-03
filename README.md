@@ -12,29 +12,39 @@ This repository is **public** on purpose, so repositories in any organization ca
 
 ## Use it
 
-Add a workflow to the application repository:
+Add a workflow to the application repository. Pull requests only render and validate (no secrets, no approvals needed); `main` publishes. `workflow_dispatch` lets you redeploy after changing a secret, because changing a GitHub secret does not trigger a run by itself.
 
 ```yaml
 name: Deploy
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 jobs:
-  deploy:
+  check:                                     # pull requests: render + validate only
+    if: github.event_name == 'pull_request'
     uses: o-fabric-io/ci-workflows/.github/workflows/gitops-deploy.yml@main
     with:
       project: acme                          # namespace / directory in foundations
       path: deploy/overlays/production       # Kustomize, Helm chart or plain YAML
       images: ghcr.io/acme/api=sha-${{ github.sha }}
+      publish: false
+    secrets: inherit
+
+  deploy:                                    # main / manual run: seal secrets and publish
+    if: github.event_name != 'pull_request'
+    uses: o-fabric-io/ci-workflows/.github/workflows/gitops-deploy.yml@main
+    with:
+      project: acme
+      path: deploy/overlays/production
+      images: ghcr.io/acme/api=sha-${{ github.sha }}
       secret-groups: |
         APP_:app-secrets
       environment: production                # GitHub Environment holding the APP_* secrets
-      publish: ${{ github.ref == 'refs/heads/main' }}   # pull requests only render and validate
     secrets: inherit
 ```
-
 Build and push the image in an earlier job and reference it by tag or digest in `images`. The deploy job runs on the shared runner pool (`runs-on` input, default `["self-hosted","foundations"]`).
 
 ### Inputs
@@ -67,6 +77,10 @@ GitHub secrets named with a prefix become one Kubernetes Secret. With `secret-gr
 | `GITHUB_TOKEN`, `OTHER` | not read |
 
 The pod uses it with `envFrom: [{secretRef: {name: app-secrets}}]`. The values are encrypted with the cluster's public certificate (Sealed Secrets): only the cluster can decrypt them, and the result is safe to commit. A secret is only rewritten when its values change (a keyed fingerprint avoids noisy commits). Removing a group removes its sealed file. Several groups give several Secrets.
+
+**Pods restart by themselves when a secret changes.** Kubernetes does not restart pods when a Secret changes (environment variables are read at start), so the pipeline puts a checksum of the secrets a workload uses on its pod template (checksum.foundations.io/secrets, for Deployments, StatefulSets and DaemonSets). A new value changes the checksum, which changes the Deployment, which rolls out. Jobs are not touched.
+
+**Changing a secret:** gh secret set APP_NAME --env production --repo <owner>/<repo>, then run the deploy workflow again (gh workflow run deploy.yml --ref main or re-run the last run). To remove a key, delete the GitHub secret and deploy again.
 
 The platform also creates `postgres` and `valkey` Secrets in the project namespace when the project is onboarded with `--postgres` / `--valkey`; reference them the same way.
 

@@ -94,5 +94,86 @@ class Groups(unittest.TestCase):
             deploy.parse_groups("A_:same\nB_:same")
 
 
+class SecretChecksums(unittest.TestCase):
+    WORKLOADS = """
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api}
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          image: a/b:1
+          envFrom: [{secretRef: {name: app-secrets}}, {secretRef: {name: valkey}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: worker}
+spec:
+  template:
+    spec:
+      containers:
+        - name: w
+          image: a/b:1
+          env: [{name: X, valueFrom: {secretKeyRef: {name: other, key: x}}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: mounted}
+spec:
+  template:
+    spec:
+      containers: [{name: m, image: a/b:1}]
+      volumes: [{name: v, secret: {secretName: app-secrets}}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: migrate}
+spec:
+  template:
+    spec:
+      containers: [{name: j, image: a/b:1, envFrom: [{secretRef: {name: app-secrets}}]}]
+"""
+
+    def docs(self):
+        return deploy.process_docs(self.WORKLOADS, "acme", {})
+
+    def annotation(self, doc):
+        return doc["spec"]["template"].get("metadata", {}).get("annotations", {}).get("checksum.foundations.io/secrets")
+
+    def test_only_workloads_that_use_the_secret_are_annotated(self):
+        docs = self.docs()
+        n = deploy.annotate_secret_checksums(docs, {"app-secrets": "fp1"})
+        by = {d["metadata"]["name"]: d for d in docs}
+        self.assertEqual(n, 2)
+        self.assertIsNotNone(self.annotation(by["api"]))        # envFrom
+        self.assertIsNotNone(self.annotation(by["mounted"]))    # volume
+        self.assertIsNone(self.annotation(by["worker"]))        # uses a Secret this pipeline does not manage
+        self.assertIsNone(self.annotation(by["migrate"]))       # Jobs are not restarted
+
+    def test_checksum_changes_with_the_secret_and_only_then(self):
+        def value(fp):
+            docs = self.docs()
+            deploy.annotate_secret_checksums(docs, {"app-secrets": fp})
+            return self.annotation(next(d for d in docs if d["metadata"]["name"] == "api"))
+        self.assertEqual(value("fp1"), value("fp1"))
+        self.assertNotEqual(value("fp1"), value("fp2"))
+
+    def test_checksum_ignores_secrets_the_pipeline_does_not_own(self):
+        docs = self.docs()
+        deploy.annotate_secret_checksums(docs, {"app-secrets": "fp1"})
+        a = self.annotation(next(d for d in docs if d["metadata"]["name"] == "api"))
+        docs = self.docs()
+        deploy.annotate_secret_checksums(docs, {"app-secrets": "fp1", "valkey": "fp9"})
+        b = self.annotation(next(d for d in docs if d["metadata"]["name"] == "api"))
+        self.assertNotEqual(a, b)   # valkey is also used by api, so it counts when it is one of the managed groups
+
+    def test_referenced_secrets(self):
+        spec = {"containers": [{"env": [{"valueFrom": {"secretKeyRef": {"name": "a"}}}], "envFrom": [{"secretRef": {"name": "b"}}]}],
+                "initContainers": [{"envFrom": [{"secretRef": {"name": "c"}}]}],
+                "volumes": [{"secret": {"secretName": "d"}}, {"projected": {"sources": [{"secret": {"name": "e"}}]}}]}
+        self.assertEqual(deploy.referenced_secrets(spec), {"a", "b", "c", "d", "e"})
+
 if __name__ == "__main__":
     unittest.main()
