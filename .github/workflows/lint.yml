@@ -1,0 +1,30 @@
+name: Lint
+
+# This repository is public: its own workflows run on GitHub-hosted runners only. Never point them at the
+# self-hosted runners, or a pull request from a fork could run code on the shared hosts.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: actionlint
+        run: |
+          set -euo pipefail
+          ver=1.7.12
+          curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ver}/actionlint_${ver}_linux_amd64.tar.gz"
+          tar -xzf /tmp/actionlint.tgz -C /tmp actionlint
+          /tmp/actionlint -color
+      - name: Python
+        run: |
+          python3 -m py_compile .github/actions/gitops-deploy/deploy.py
+          python3 -m pip install --quiet pyyaml
+          python3 -m unittest discover -s tests -v
