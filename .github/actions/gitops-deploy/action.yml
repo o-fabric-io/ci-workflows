@@ -26,7 +26,7 @@ inputs:
       Leave empty if the application needs no secrets.
     default: ""
   secrets-json:
-    description: "Pass ${{ toJSON(secrets) }} (or `secrets: inherit` in the reusable workflow). Only the prefixes above are read."
+    description: "Pass the JSON of the secrets context (toJSON of secrets), or use `secrets: inherit` in the reusable workflow. Only the prefixes above are read."
     default: "{}"
   deploy-key:
     description: Private key of a deploy key with write access to the foundations repository. Not needed for a dry run.
