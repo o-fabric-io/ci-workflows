@@ -1,0 +1,97 @@
+name: GitOps deploy
+
+# Reusable workflow: call it from an application repository.
+#
+#   jobs:
+#     deploy:
+#       uses: o-fabric-io/ci-workflows/.github/workflows/gitops-deploy.yml@main
+#       with:
+#         project: acme
+#         path: deploy/overlays/production
+#         images: ghcr.io/acme/api=sha-${{ github.sha }}
+#         secret-groups: "APP_:app-secrets"
+#         environment: production
+#         publish: ${{ github.ref == 'refs/heads/main' }}
+#       secrets: inherit
+#
+# See the README for what each input does and what the repository must provide.
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Project (namespace) in the foundations repository.
+        type: string
+        required: true
+      path:
+        description: Directory with the manifests (Kustomize, Helm chart or plain YAML).
+        type: string
+        default: deploy
+      images:
+        description: One `repository=tag` per line.
+        type: string
+        default: ""
+      helm-values:
+        description: Helm only. Values files relative to path, one per line.
+        type: string
+        default: ""
+      secret-groups:
+        description: One `PREFIX:secret-name` per line.
+        type: string
+        default: ""
+      environment:
+        description: GitHub Environment whose secrets the deploy may read (leave empty for repository secrets only).
+        type: string
+        default: ""
+      publish:
+        description: Commit to the foundations repository. false = render and validate only (use on pull requests).
+        type: boolean
+        default: true
+      foundations-repo:
+        type: string
+        default: o-fabric-io/foundations
+      foundations-ref:
+        type: string
+        default: main
+      kubeseal-version:
+        type: string
+        default: "0.41.2"
+      runs-on:
+        description: JSON for runs-on.
+        type: string
+        default: '["self-hosted","foundations"]'
+      timeout-minutes:
+        type: number
+        default: 15
+    secrets:
+      FOUNDATIONS_DEPLOY_KEY:
+        description: Private key of a deploy key with write access to the foundations repository (required when publish is true).
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: deploy ${{ inputs.project }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    environment: ${{ inputs.environment || null }}
+    # One deploy per project at a time: they all write the same directory of the same repository.
+    concurrency:
+      group: gitops-deploy-${{ inputs.project }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: o-fabric-io/ci-workflows/.github/actions/gitops-deploy@main
+        with:
+          project: ${{ inputs.project }}
+          path: ${{ inputs.path }}
+          images: ${{ inputs.images }}
+          helm-values: ${{ inputs.helm-values }}
+          secret-groups: ${{ inputs.secret-groups }}
+          secrets-json: ${{ toJSON(secrets) }}
+          deploy-key: ${{ secrets.FOUNDATIONS_DEPLOY_KEY }}
+          publish: ${{ inputs.publish }}
+          foundations-repo: ${{ inputs.foundations-repo }}
+          foundations-ref: ${{ inputs.foundations-ref }}
+          kubeseal-version: ${{ inputs.kubeseal-version }}

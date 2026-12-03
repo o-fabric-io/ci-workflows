@@ -1,0 +1,160 @@
+name: gitops-deploy
+description: >-
+  Render an application's manifests (Kustomize, Helm or plain YAML), seal its secrets with the cluster's public
+  certificate, validate the result with the foundations repository's own checks, and commit it to
+  gitops/projects/<project>/app/ of the foundations repository. Argo CD deploys from there.
+
+inputs:
+  project:
+    description: Project (namespace) name. Must already exist in the foundations repository (scripts/project.py new).
+    required: true
+  path:
+    description: Directory with the manifests, relative to the repository root.
+    default: deploy
+  images:
+    description: |
+      Image versions to set, one `repository=tag` per line, e.g. `ghcr.io/acme/api=sha-1a2b3c4`
+      (`repository=sha256:...` pins a digest). Applied to every container and init container.
+    default: ""
+  helm-values:
+    description: Helm charts only. Values files relative to `path`, one per line.
+    default: ""
+  secret-groups:
+    description: |
+      How GitHub secrets become Kubernetes Secrets, one `PREFIX:secret-name` per line. Every secret whose name starts
+      with PREFIX goes into the Secret secret-name, with the prefix removed: `APP_DB_PASSWORD` -> key `DB_PASSWORD`.
+      Leave empty if the application needs no secrets.
+    default: ""
+  secrets-json:
+    description: "Pass ${{ toJSON(secrets) }} (or `secrets: inherit` in the reusable workflow). Only the prefixes above are read."
+    default: "{}"
+  deploy-key:
+    description: Private key of a deploy key with write access to the foundations repository. Not needed for a dry run.
+    default: ""
+  publish:
+    description: '"true" commits to the foundations repository, anything else only renders and validates.'
+    default: "true"
+  foundations-repo:
+    description: owner/name of the GitOps repository.
+    default: o-fabric-io/foundations
+  foundations-ref:
+    description: Branch to read and push.
+    default: main
+  foundations-remote:
+    description: Override the clone URL (tests). Default is git@github.com:<foundations-repo>.git.
+    default: ""
+  kubeseal-version:
+    description: Must match the Sealed Secrets controller in the cluster.
+    default: "0.41.2"
+  title:
+    description: One line for the commit message.
+    default: ""
+
+outputs:
+  changed:
+    description: '"true" if a commit was pushed, "false" if the cluster already has this version, "dry-run" otherwise.'
+    value: ${{ steps.deploy.outputs.changed }}
+  commit:
+    description: Commit in the foundations repository.
+    value: ${{ steps.deploy.outputs.commit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Access to the foundations repository
+      shell: bash
+      env:
+        DEPLOY_KEY: ${{ inputs.deploy-key }}
+      run: |
+        set -euo pipefail
+        key="$RUNNER_TEMP/foundations_deploy_key"
+        hosts="$RUNNER_TEMP/foundations_known_hosts"
+        # GitHub's published SSH host keys, so the clone is not open to a man in the middle.
+        curl -fsSL https://api.github.com/meta | python3 -c 'import json,sys; print("\n".join("github.com " + k for k in json.load(sys.stdin)["ssh_keys"]))' > "$hosts"
+        if [ -n "$DEPLOY_KEY" ]; then
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          echo "GIT_SSH_COMMAND=ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$hosts -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
+        else
+          echo "GIT_SSH_COMMAND=ssh -o UserKnownHostsFile=$hosts -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
+        fi
+
+    - name: Clone the foundations repository
+      shell: bash
+      env:
+        REPO: ${{ inputs.foundations-repo }}
+        REF: ${{ inputs.foundations-ref }}
+        REMOTE: ${{ inputs.foundations-remote }}
+      run: |
+        set -euo pipefail
+        dir="$RUNNER_TEMP/foundations"
+        rm -rf "$dir"
+        git clone -q --branch "$REF" "${REMOTE:-git@github.com:$REPO.git}" "$dir"
+        echo "FOUNDATIONS_DIR=$dir" >> "$GITHUB_ENV"
+
+    - name: Install kubeseal (checksum verified, cached on the runner host)
+      shell: bash
+      env:
+        VERSION: ${{ inputs.kubeseal-version }}
+      run: |
+        set -euo pipefail
+        dir="$HOME/.cache/ci-workflows/kubeseal-$VERSION"
+        if [ ! -x "$dir/kubeseal" ]; then
+          tmp="$(mktemp -d)"
+          base="https://github.com/bitnami-labs/sealed-secrets/releases/download/v$VERSION"
+          curl -fsSL -o "$tmp/ks.tgz" "$base/kubeseal-$VERSION-linux-amd64.tar.gz"
+          curl -fsSL -o "$tmp/sums" "$base/sealed-secrets_${VERSION}_checksums.txt"
+          want="$(grep " kubeseal-$VERSION-linux-amd64.tar.gz\$" "$tmp/sums" | cut -d' ' -f1)"
+          got="$(sha256sum "$tmp/ks.tgz" | cut -d' ' -f1)"
+          [ -n "$want" ] && [ "$want" = "$got" ] || { echo "kubeseal checksum mismatch"; exit 1; }
+          mkdir -p "$dir"
+          tar -xzf "$tmp/ks.tgz" -C "$dir" kubeseal
+          rm -rf "$tmp"
+        fi
+        echo "KUBESEAL=$dir/kubeseal" >> "$GITHUB_ENV"
+
+    - name: Tools from the foundations repository (kubectl, helm, kubeconform, python)
+      shell: bash
+      run: |
+        set -euo pipefail
+        export PATH="$HOME/.local/bin:$PATH"
+        if ! command -v mise >/dev/null 2>&1; then curl -fsSL https://mise.run | sh; fi
+        cd "$FOUNDATIONS_DIR"
+        export MISE_YES=1
+        mise trust mise.toml
+        lock=""
+        if command -v ghr-exclusive >/dev/null 2>&1; then lock="ghr-exclusive mise-install"; fi
+        $lock mise install
+        mise exec -- python -m pip install --quiet --disable-pip-version-check pyyaml
+
+    - name: Render, seal, validate, publish
+      id: deploy
+      shell: bash
+      env:
+        ALL_SECRETS: ${{ inputs.secrets-json }}
+        FINGERPRINT_KEY: ${{ inputs.deploy-key }}
+        PROJECT: ${{ inputs.project }}
+        SRC: ${{ inputs.path }}
+        IMAGES: ${{ inputs.images }}
+        HELM_VALUES: ${{ inputs.helm-values }}
+        GROUPS_SPEC: ${{ inputs.secret-groups }}
+        FOUNDATIONS_REF: ${{ inputs.foundations-ref }}
+        PUBLISH: ${{ inputs.publish }}
+        TITLE: ${{ inputs.title }}
+        SOURCE_REF: ${{ github.repository }}@${{ github.sha }}
+      run: |
+        set -euo pipefail
+        export PATH="$HOME/.local/bin:$PATH"
+        args=(--project "$PROJECT" --src "$GITHUB_WORKSPACE/$SRC" --foundations-dir "$FOUNDATIONS_DIR"
+              --images "$IMAGES" --helm-values "$HELM_VALUES" --secret-groups "$GROUPS_SPEC"
+              --secrets-env ALL_SECRETS --source-ref "$SOURCE_REF" --title "$TITLE" --branch "$FOUNDATIONS_REF")
+        # Without the deploy key (dry run) every run reseals, which is fine: nothing is committed.
+        if [ -n "$FINGERPRINT_KEY" ]; then args+=(--fingerprint-key-env FINGERPRINT_KEY); fi
+        if [ "$PUBLISH" = "true" ]; then args+=(--publish); fi
+        cd "$FOUNDATIONS_DIR"
+        mise exec -- python "${{ github.action_path }}/deploy.py" "${args[@]}"
+
+    - name: Remove the deploy key from the runner
+      if: always()
+      shell: bash
+      run: rm -f "$RUNNER_TEMP/foundations_deploy_key"
