@@ -7,7 +7,7 @@ Runs inside the `gitops-deploy` composite action (see action.yml), but works on 
       --images "ghcr.io/acme/api=sha-1a2b3c4" --secret-groups "APP_:app-secrets" --secrets-env ALL_SECRETS
 
 Steps: render -> seal secrets -> validate -> (publish). Everything the application owns ends up in
-gitops/projects/<project>/app/ of the foundations repository; nothing else in the project directory is touched.
+gitops/projects/<project>/<environment>/app/ of the foundations repository; nothing else in the project directory is touched.
 """
 from __future__ import annotations
 
@@ -252,8 +252,7 @@ def git(fdir: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
     return run(["git", *args], cwd=fdir, check=check)
 
 
-def publish(fdir: Path, project: str, branch: str, message: str, name: str, email: str) -> dict:
-    rel = f"gitops/projects/{project}/app"
+def publish(fdir: Path, rel: str, branch: str, message: str, name: str, email: str) -> dict:
     git(fdir, "config", "user.name", name)
     git(fdir, "config", "user.email", email)
     git(fdir, "add", "-A", rel)
@@ -278,7 +277,8 @@ def publish(fdir: Path, project: str, branch: str, message: str, name: str, emai
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--project", required=True, help="project (namespace) name in the foundations repository")
+    p.add_argument("--project", required=True, help="project name in the foundations repository")
+    p.add_argument("--environment", default="production", help="environment (default production); the namespace is <project>-<environment>")
     p.add_argument("--src", required=True, help="directory with the application's manifests")
     p.add_argument("--foundations-dir", required=True, help="a clone of the foundations repository")
     p.add_argument("--images", default="", help="lines of repository=tag")
@@ -294,30 +294,33 @@ def main() -> None:
     p.add_argument("--git-email", default="ci-workflows@users.noreply.github.com")
     a = p.parse_args()
 
-    if not NAME_RE.match(a.project):
-        die("project must be a DNS label")
+    for label, val in (("project", a.project), ("environment", a.environment)):
+        if not NAME_RE.match(val):
+            die(f"{label} must be a DNS label")
+    ns = f"{a.project}-{a.environment}"
     fdir = Path(a.foundations_dir).resolve()
     src = Path(a.src).resolve()
     if not (fdir / "scripts" / "project.py").exists():
         die(f"{fdir} is not a foundations checkout")
-    if not (fdir / "gitops" / "projects" / a.project).is_dir():
-        die(f"gitops/projects/{a.project} does not exist in the foundations repository: onboard the project first "
-            f"(python scripts/project.py new {a.project} [--postgres] [--valkey]) and merge it")
+    env_dir = fdir / "gitops" / "projects" / a.project / a.environment
+    if not env_dir.is_dir():
+        die(f"gitops/projects/{a.project}/{a.environment} does not exist in the foundations repository: onboard it first "
+            f"(python scripts/project.py new {a.project} --env {a.environment} [--postgres] [--valkey]) and merge it")
     if not src.is_dir():
         die(f"{src} is not a directory")
-    app_dir = fdir / "gitops" / "projects" / a.project / "app"
+    app_dir = env_dir / "app"
 
-    docs = process_docs(render_source(src, a.project, a.helm_values.split()), a.project, parse_images(a.images))
+    docs = process_docs(render_source(src, ns, a.helm_values.split()), ns, parse_images(a.images))
     groups = parse_groups(a.secret_groups)
     if groups or (app_dir / "secrets").exists():
-        seal_groups(fdir, a.project, groups, a.secrets_env, a.fingerprint_key_env or None, app_dir)
+        seal_groups(fdir, ns, groups, a.secrets_env, a.fingerprint_key_env or None, app_dir)
     restarted = annotate_secret_checksums(docs, secret_fingerprints(app_dir, groups)) if groups else 0
     if restarted:
         print(f"added a secret checksum to {restarted} workload(s): they restart when a secret value changes")
     write_rendered(docs, app_dir)
 
     print("== validating")
-    proc = subprocess.run([sys.executable, "scripts/ci/validate_gitops.py", "--project", a.project], cwd=fdir, capture_output=True, text=True)
+    proc = subprocess.run([sys.executable, "scripts/ci/validate_gitops.py", "--project", a.project, "--env", a.environment], cwd=fdir, capture_output=True, text=True)
     print(proc.stdout.rstrip())
     if proc.returncode != 0:
         die(f"validation failed:\n{proc.stdout}{proc.stderr}".rstrip())
@@ -325,7 +328,7 @@ def main() -> None:
     result = {"changed": "unknown", "commit": "", "files": ""}
     if a.publish:
         title = a.title or f"deploy {a.source_ref}"
-        result = publish(fdir, a.project, a.branch, f"deploy({a.project}): {title}\n\nSource: {a.source_ref}", a.git_name, a.git_email)
+        result = publish(fdir, app_dir.relative_to(fdir).as_posix(), a.branch, f"deploy({a.project}/{a.environment}): {title}\n\nSource: {a.source_ref}", a.git_name, a.git_email)
     else:
         print("dry run: nothing was committed")
         result["changed"] = "dry-run"
@@ -335,7 +338,7 @@ def main() -> None:
             fh.write(f"changed={result['changed']}\ncommit={result['commit']}\n")
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
-            fh.write(f"### GitOps deploy: {a.project}\n\n- source: `{a.source_ref}`\n- result: **{result['changed']}**\n")
+            fh.write(f"### GitOps deploy: {a.project}/{a.environment}\n\n- source: `{a.source_ref}`\n- result: **{result['changed']}**\n")
             if result["commit"]:
                 fh.write(f"- foundations commit: `{result['commit'][:10]}`\n")
             if result["files"]:

@@ -2,12 +2,15 @@ name: gitops-deploy
 description: >-
   Render an application's manifests (Kustomize, Helm or plain YAML), seal its secrets with the cluster's public
   certificate, validate the result with the foundations repository's own checks, and commit it to
-  gitops/projects/<project>/app/ of the foundations repository. Argo CD deploys from there.
+  gitops/projects/<project>/<environment>/app/ of the foundations repository. Argo CD deploys from there.
 
 inputs:
   project:
-    description: Project (namespace) name. Must already exist in the foundations repository (scripts/project.py new).
+    description: Project name. Its environment must already exist in the foundations repository (scripts/project.py new).
     required: true
+  environment:
+    description: Environment (default production). The manifests go to gitops/projects/<project>/<environment>/app/ and run in the namespace <project>-<environment>.
+    default: production
   path:
     description: Directory with the manifests, relative to the repository root.
     default: deploy
@@ -134,6 +137,7 @@ runs:
         ALL_SECRETS: ${{ inputs.secrets-json }}
         FINGERPRINT_KEY: ${{ inputs.deploy-key }}
         PROJECT: ${{ inputs.project }}
+        ENVIRONMENT: ${{ inputs.environment }}
         SRC: ${{ inputs.path }}
         IMAGES: ${{ inputs.images }}
         HELM_VALUES: ${{ inputs.helm-values }}
@@ -145,7 +149,7 @@ runs:
       run: |
         set -euo pipefail
         export PATH="$HOME/.local/bin:$PATH"
-        args=(--project "$PROJECT" --src "$GITHUB_WORKSPACE/$SRC" --foundations-dir "$FOUNDATIONS_DIR"
+        args=(--project "$PROJECT" --environment "$ENVIRONMENT" --src "$GITHUB_WORKSPACE/$SRC" --foundations-dir "$FOUNDATIONS_DIR"
               --images "$IMAGES" --helm-values "$HELM_VALUES" --secret-groups "$GROUPS_SPEC"
               --secrets-env ALL_SECRETS --source-ref "$SOURCE_REF" --title "$TITLE" --branch "$FOUNDATIONS_REF")
         # Without the deploy key (dry run) every run reseals, which is fine: nothing is committed.

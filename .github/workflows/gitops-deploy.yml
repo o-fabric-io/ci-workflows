@@ -19,7 +19,7 @@ on:
   workflow_call:
     inputs:
       project:
-        description: Project (namespace) in the foundations repository.
+        description: Project in the foundations repository (gitops/projects/<project>/<environment>).
         type: string
         required: true
       path:
@@ -39,7 +39,7 @@ on:
         type: string
         default: ""
       environment:
-        description: GitHub Environment whose secrets the deploy may read (leave empty for repository secrets only).
+        description: Environment. Selects gitops/projects/<project>/<environment>/ (namespace <project>-<environment>) and is also the GitHub Environment whose secrets and approvals apply. Empty = production in foundations, repository secrets only in GitHub.
         type: string
         default: ""
       publish:
@@ -78,13 +78,14 @@ jobs:
     environment: ${{ inputs.environment || null }}
     # One deploy per project at a time: they all write the same directory of the same repository.
     concurrency:
-      group: gitops-deploy-${{ inputs.project }}
+      group: gitops-deploy-${{ inputs.project }}-${{ inputs.environment || 'production' }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
       - uses: o-fabric-io/ci-workflows/.github/actions/gitops-deploy@main
         with:
           project: ${{ inputs.project }}
+          environment: ${{ inputs.environment || 'production' }}
           path: ${{ inputs.path }}
           images: ${{ inputs.images }}
           helm-values: ${{ inputs.helm-values }}
