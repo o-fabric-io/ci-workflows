@@ -84,6 +84,25 @@ The pod uses it with `envFrom: [{secretRef: {name: app-secrets}}]`. The values a
 
 The platform also creates `postgres` and `valkey` Secrets in the project namespace when the project is onboarded with `--postgres` / `--valkey`; reference them the same way.
 
+## Custom domains for your customers
+
+To serve a customer''s own domain (Cloudflare for SaaS), put a `CustomDomain` in your manifests like any other object. The platform controller registers the hostname with Cloudflare, creates the Ingress, and reports progress in `status`:
+
+```yaml
+apiVersion: foundations.io/v1
+kind: CustomDomain
+metadata:
+  name: pay-acme-com-br
+spec:
+  host: pay.acme.com.br          # the customer's own name: lowercase, not under our zone
+  service: checkout              # a Service in this namespace
+  port: 80                       # default 80
+  validation: http               # http (default) or txt (validate the certificate with a TXT record first)
+  customer: acme                 # free label
+```
+
+The customer then points a CNAME at the platform's connect hostname (`kubectl get customdomain` shows it in `status.cnameTarget`). Nothing else is needed in your pipeline: the object is published like the rest of `app/`. A host can be claimed once across all projects (the validation fails otherwise), and removing the object leaves the hostname registered in Cloudflare unless it carries the annotation `foundations.io/deletion-policy: delete`. See `docs/projects.md` in the foundations repository.
+
 ## What the pipeline guarantees (and refuses)
 
 - Everything the application owns lands in `gitops/projects/<project>/<environment>/app/` and is **replaced as a whole** on each deploy. Nothing else in the environment directory (namespace, database and Valkey credentials) is touched.
