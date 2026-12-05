@@ -54,6 +54,13 @@ class Rules(unittest.TestCase):
         docs = deploy.process_docs(DEPLOYMENT, "acme", {})
         self.assertEqual(docs[0]["metadata"]["namespace"], "acme")
 
+    def test_custom_domain_passes_through_in_the_project_namespace(self):
+        src = "apiVersion: foundations.io/v1\nkind: CustomDomain\nmetadata: {name: pay-acme}\nspec: {host: pay.acme.com.br, service: web}\n"
+        docs = deploy.process_docs(src, "acme", {})
+        self.assertEqual(docs[0]["kind"], "CustomDomain")
+        self.assertEqual(docs[0]["metadata"]["namespace"], "acme")
+        self.assertEqual(docs[0]["spec"]["host"], "pay.acme.com.br")
+
     def test_other_namespace_rejected(self):
         with self.assertRaises(SystemExit):
             deploy.process_docs("apiVersion: v1\nkind: ConfigMap\nmetadata: {name: x, namespace: postgres}\n", "acme", {})
